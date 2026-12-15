@@ -1,0 +1,8 @@
+/target/
+/dist/
+*.bin
+*.elf
+mp4-streaming
+/.env
+/*.ndjson
+/Videos/

@@ -1,0 +1,99 @@
+contract_version: v1
+
+search:
+  type: controller
+  name: mp4-streaming
+  platforms: [linux-amd64]
+  description: Browses a local MP4 library and streams monochrome frames to a Pepeunit display.
+
+docs:
+  installation: |
+    1. On Linux amd64, install `ffmpeg` and `ffprobe` on `PATH`, the system TLS CA certificates, and the OpenSSL 3 runtime. Use Debian 13 or a compatible runtime.
+    2. Create a Unit in Pepeunit, select the release tag and `mp4-streaming-linux-amd64.bin`, then save the environment. Match `WIDTH` and `HEIGHT` to the display.
+    3. Download the executable and `.env` from Pepeunit into the same directory. Put MP4 files in `Videos/` there or set `VIDEO_DIR` to a different directory.
+    4. Link the display's `encoder_action` output to this Unit's `encoder_action` input. Link this Unit's `frame_stream` output to the display's `frame_stream` input.
+    5. Run `chmod +x mp4-streaming-linux-amd64.bin` and `./mp4-streaming-linux-amd64.bin`. Check that the Unit comes online and the display shows the menu.
+  algorithm: |
+    The Unit indexes MP4 files and folders periodically. When you select a video, FFmpeg decodes, scales, and converts it to grayscale. The Unit enhances contrast and edges, then applies Floyd–Steinberg dithering. It keeps a small buffer of decoded frames in memory.
+
+    In menus, turn the encoder to move, click to select, and hold to go back. In the library, double-click a file for details or a directory to play its videos. Random playback shuffles the library. The Actions menu can rescan files and show Unit information.
+
+    During playback, click to pause or resume, turn to seek, and hold to return. The Unit loops the selected video or playlist.
+
+    `frame_stream` uses the PUF1 binary format with vertically packed pixels, compressed keyframes, and XOR deltas. Periodic keyframes recover from dropped packets. `library_list` publishes a bounded catalog snapshot on changes and reconnection.
+
+env:
+  VIDEO_DIR:
+    type: string
+    max_length: 1024
+    default: Videos
+    description: Absolute directory or path relative to the executable containing MP4 files.
+  VIDEO_FPS:
+    type: int
+    min: 1
+    max: 30
+    default: 20
+    description: Video playback frames per second.
+  UI_FPS:
+    type: int
+    min: 1
+    max: 30
+    default: 5
+    description: Maximum menu frames per second.
+  WIDTH:
+    type: int
+    min: 32
+    max: 256
+    default: 128
+    description: Frame width in pixels. Match the display.
+  HEIGHT:
+    type: int
+    min: 24
+    max: 128
+    default: 64
+    description: Frame height in pixels. Match the display.
+  ITEMS_PER_PAGE:
+    type: int
+    min: 1
+    max: 12
+    default: 4
+    description: Maximum menu items per page. The screen height may lower this limit.
+  SEEK_SECONDS:
+    type: int
+    min: 1
+    max: 600
+    default: 5
+    description: Seconds to seek on each turn during playback.
+
+input:
+  encoder_action:
+    type: string
+    codec: utf8
+    max_bytes: 6
+    enum: [One, Double, Long, Right, Left]
+    qos: 0
+    description: Bare UTF-8 action from the display encoder.
+
+output:
+  library_list:
+    type: object
+    codec: json
+    qos: 0
+    description: Bounded list of relative MP4 paths and their readiness.
+    fields:
+      total: {type: int, min: 0, max: 4096}
+      truncated: {type: bool}
+      files:
+        type: array
+        max_items: 128
+        items:
+          type: object
+          fields:
+            path: {type: string, max_bytes: 192}
+            status: {type: string, max_bytes: 7, enum: [Pending, Ready, Error]}
+  frame_stream:
+    type: bytes
+    codec: raw
+    max_bytes: 4114
+    qos: 0
+    description: PUF1 monochrome keyframe or XOR delta for the configured display.
