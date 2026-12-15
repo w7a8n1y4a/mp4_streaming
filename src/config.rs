@@ -33,7 +33,7 @@ impl Config {
         };
         Ok(Self {
             root,
-            video_fps: num("VIDEO_FPS", 20, 1, 30)?,
+            video_fps: num("VIDEO_FPS", 20, 1, 60)?,
             ui_fps: num("UI_FPS", 5, 1, 30)?,
             geometry: Geometry {
                 width: num("WIDTH", 128, 32, 256)? as u16,

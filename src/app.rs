@@ -66,6 +66,7 @@ struct Playback {
     playlist: Playlist,
     position: f64,
     decoder: Option<Decoder>,
+    next_decoder: Option<(PathBuf, Decoder)>,
     last_frame: Option<Vec<u8>>,
     paused: bool,
     failed: usize,
@@ -84,6 +85,7 @@ impl Playback {
             playlist,
             position: 0.0,
             decoder: None,
+            next_decoder: None,
             last_frame: None,
             paused: false,
             failed: 0,
@@ -94,15 +96,53 @@ impl Playback {
 
     fn restart(&mut self) {
         self.decoder = None;
+        self.next_decoder = None;
         self.waiting_for_frame = true;
+    }
+
+    fn start_decoder(&mut self, config: &Config) {
+        let prepared = self
+            .next_decoder
+            .take()
+            .filter(|(path, _)| self.position == 0.0 && path == self.current_path());
+        self.decoder = Some(prepared.map_or_else(
+            || {
+                Decoder::start(
+                    config.root.join(self.current_path()),
+                    self.position,
+                    config.geometry,
+                    config.video_fps,
+                )
+            },
+            |(_, decoder)| decoder,
+        ));
+    }
+
+    fn prefill_next(&mut self, config: &Config) {
+        if self.next_decoder.is_some() {
+            return;
+        }
+        let path = self
+            .files
+            .get(self.current + 1)
+            .or_else(|| (self.playlist != Playlist::Shuffle).then(|| &self.files[0]));
+        if let Some(path) = path {
+            let decoder = Decoder::start(
+                config.root.join(path),
+                0.0,
+                config.geometry,
+                config.video_fps,
+            );
+            self.next_decoder = Some((path.clone(), decoder));
+        }
     }
 
     fn advance(&mut self, catalog: &Catalog) -> bool {
         if self.playlist != Playlist::Single && !catalog.videos.contains_key(self.current_path()) {
-            self.files.remove(self.current);
-            if self.files.is_empty() {
+            if self.files.len() == 1 {
                 return false;
             }
+            self.files.remove(self.current);
         } else {
             self.current += 1;
         }
@@ -113,7 +153,8 @@ impl Playback {
             }
         }
         self.position = 0.0;
-        self.restart();
+        self.decoder = None;
+        self.waiting_for_frame = true;
         true
     }
 
@@ -446,6 +487,7 @@ impl App {
             self.message = None;
             self.discontinuity();
         }
+        let fps = self.fps() as u8;
         if self.message.is_none()
             && let Some(playing) = &mut self.playing
         {
@@ -465,20 +507,13 @@ impl App {
                     .is_none_or(|hint| now >= hint.resume_at)
             {
                 if playing.decoder.is_none() {
-                    playing.decoder = Some(Decoder::start(
-                        self.config.root.join(playing.current_path()),
-                        playing.position,
-                        geometry,
-                        self.config.video_fps,
-                    ));
+                    playing.start_decoder(&self.config);
                 }
-                match playing
-                    .decoder
-                    .as_mut()
-                    .expect("active decoder")
-                    .frames
-                    .try_recv()
-                {
+                let frames = &mut playing.decoder.as_mut().expect("active decoder").frames;
+                let frame = frames.try_recv();
+                let finished_clip = frames.is_closed();
+                let empty = frames.is_empty();
+                match frame {
                     Ok(Ok(frame)) => {
                         if playing.waiting_for_frame
                             && let Some(hint) = &mut playing.seek_hint
@@ -492,6 +527,13 @@ impl App {
                         playing.last_frame = Some(frame);
                         playing.failed = 0;
                         changed = true;
+                        if !playing.paused && finished_clip {
+                            // Present the buffered tail while the next process starts.
+                            playing.prefill_next(&self.config);
+                            if empty && playing.advance(&self.catalog) {
+                                playing.start_decoder(&self.config);
+                            }
+                        }
                     }
                     Err(TryRecvError::Empty) => {}
                     Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
@@ -501,7 +543,7 @@ impl App {
                             self.playing = None;
                             self.show("Нет данных");
                         } else {
-                            self.discontinuity();
+                            playing.start_decoder(&self.config);
                         }
                         return None;
                     }
@@ -524,6 +566,7 @@ impl App {
                     pixels,
                     geometry,
                     source: self.source,
+                    fps,
                 });
             }
             if !self.dirty {
@@ -544,6 +587,7 @@ impl App {
             pixels,
             geometry,
             source: self.source,
+            fps,
         })
     }
 

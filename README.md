@@ -16,7 +16,7 @@ In menus, turn the encoder to move, click to select, and hold to go back. In the
 
 During playback, click to pause or resume, turn to seek, and hold to return. The Unit loops the selected video or playlist.
 
-`frame_stream` uses the PUF1 binary format with vertically packed pixels, compressed keyframes, and XOR deltas. Periodic keyframes recover from dropped packets. `library_list` publishes a bounded catalog snapshot on changes and reconnection.
+`frame_stream` sends each changed image as an independent PUF2 binary frame with vertically packed pixels and nominal frame rate. Each frame uses run-length encoding when smaller than the raw pixel data. `library_list` publishes a bounded catalog snapshot on changes and reconnection.
 
 ## Installation
 
@@ -41,7 +41,7 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
   "VIDEO_FPS": {
     "type": "int",
     "min": 1,
-    "max": 30,
+    "max": 60,
     "default": 20,
     "description": "Video playback frames per second.",
     "optional": false,
@@ -300,7 +300,7 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
     "codec": "raw",
     "max_bytes": 4114,
     "qos": 0,
-    "description": "PUF1 monochrome keyframe or XOR delta for the configured display.",
+    "description": "Independent PUF2 monochrome frame for the configured display.",
     "optional": false,
     "nullable": false,
     "routing": "broadcast"

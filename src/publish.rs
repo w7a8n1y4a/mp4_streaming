@@ -35,9 +35,9 @@ pub async fn send_frames(
         let frame = frames.borrow_and_update().clone().expect("frame available");
         let now = Instant::now();
         if let Some(packet) = encoder.prepare(&frame, now) {
-            match client.publish_to_topics(FRAME_TOPIC, packet.bytes).await {
+            match client.publish_to_topics(FRAME_TOPIC, packet).await {
                 Ok(true) => {
-                    encoder.commit(&frame, packet.key, Instant::now());
+                    encoder.commit(&frame, Instant::now());
                     if !connected {
                         reconnect.send_modify(|revision| *revision = revision.wrapping_add(1));
                         connected = true;
@@ -53,9 +53,11 @@ pub async fn send_frames(
                 }
             }
         }
+        let refresh_at = encoder.refresh_at();
         tokio::select! {
+            biased;
             result = frames.changed() => if result.is_err() { return },
-            () = tokio::time::sleep_until(encoder.key_due().into()) => {},
+            () = tokio::time::sleep_until(refresh_at.unwrap_or(now).into()), if refresh_at.is_some() => {},
         }
     }
 }
