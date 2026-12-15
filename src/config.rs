@@ -23,7 +23,7 @@ impl Config {
                 .ok_or(name),
         };
         let root = match settings.get("VIDEO_DIR") {
-            None => home.join("Videos"),
+            None => home.join("videos"),
             Some(value) => home.join(
                 value
                     .as_str()

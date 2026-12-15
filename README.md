@@ -22,7 +22,7 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
 
 1. On Linux amd64, install `ffmpeg` and `ffprobe` on `PATH`, the system TLS CA certificates, and the OpenSSL 3 runtime. Use Debian 13 or a compatible runtime.
 2. Create a Unit in Pepeunit, select the release tag and `mp4-streaming-linux-amd64.bin`, then save the environment. Match `WIDTH` and `HEIGHT` to the display.
-3. Download the executable and `.env` from Pepeunit into the same directory. Put MP4 files in `Videos/` there or set `VIDEO_DIR` to a different directory.
+3. Download the executable and `.env` from Pepeunit into the same directory. Put MP4 files in `videos/` there or set `VIDEO_DIR` to a different directory.
 4. Link the display's `encoder_action` output to this Unit's `encoder_action` input. Link this Unit's `frame_stream` output to the display's `frame_stream` input.
 5. Run `chmod +x mp4-streaming-linux-amd64.bin` and `./mp4-streaming-linux-amd64.bin`. Check that the Unit comes online and the display shows the menu.
 
@@ -33,7 +33,7 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
   "VIDEO_DIR": {
     "type": "string",
     "max_length": 1024,
-    "default": "Videos",
+    "default": "videos",
     "description": "Absolute directory or path relative to the executable containing MP4 files.",
     "optional": false,
     "nullable": false
