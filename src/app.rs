@@ -2,10 +2,11 @@ use crate::{
     config::Config,
     frame::Frame,
     media::{Catalog, Decoder, Status},
-    ui::Canvas,
+    ui::{Canvas, Icon},
 };
 use rand::seq::SliceRandom;
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -43,55 +44,125 @@ enum Page {
     Actions(usize),
 }
 
+#[derive(Clone, PartialEq)]
+enum Playlist {
+    Single,
+    Directory(PathBuf),
+    Shuffle,
+}
+
+struct SeekHint {
+    seconds: i64,
+    resume_at: Instant,
+    hide_at: Instant,
+}
+
+const SEEK_SETTLE: Duration = Duration::from_millis(80);
+const SEEK_HINT_DURATION: Duration = Duration::from_millis(500);
+
 struct Playback {
     files: Vec<PathBuf>,
     current: usize,
-    random: bool,
+    playlist: Playlist,
     position: f64,
     decoder: Option<Decoder>,
     last_frame: Option<Vec<u8>>,
     paused: bool,
     failed: usize,
-    overlay: Option<(String, Instant)>,
+    waiting_for_frame: bool,
+    seek_hint: Option<SeekHint>,
 }
 
 impl Playback {
-    fn new(mut files: Vec<PathBuf>, random: bool) -> Self {
-        if random {
+    fn new(mut files: Vec<PathBuf>, playlist: Playlist) -> Self {
+        if playlist == Playlist::Shuffle {
             files.shuffle(&mut rand::rng());
         }
         Self {
             files,
             current: 0,
-            random,
+            playlist,
             position: 0.0,
             decoder: None,
             last_frame: None,
             paused: false,
             failed: 0,
-            overlay: None,
+            waiting_for_frame: true,
+            seek_hint: None,
         }
     }
 
     fn restart(&mut self) {
         self.decoder = None;
-        self.last_frame = None;
+        self.waiting_for_frame = true;
     }
 
-    fn advance(&mut self) {
-        self.current += 1;
+    fn advance(&mut self, catalog: &Catalog) -> bool {
+        if self.playlist != Playlist::Single && !catalog.videos.contains_key(self.current_path()) {
+            self.files.remove(self.current);
+            if self.files.is_empty() {
+                return false;
+            }
+        } else {
+            self.current += 1;
+        }
         if self.current == self.files.len() {
             self.current = 0;
-            if self.random {
+            if self.playlist == Playlist::Shuffle {
                 self.files.shuffle(&mut rand::rng());
             }
         }
         self.position = 0.0;
         self.restart();
+        true
     }
 
     fn current_path(&self) -> &Path {
         &self.files[self.current]
+    }
+
+    fn update_playlist(&mut self, mut available: Vec<PathBuf>) {
+        let current = self.current_path().to_owned();
+        if self.playlist == Playlist::Shuffle {
+            let mut available: BTreeSet<_> = available.into_iter().collect();
+            self.files
+                .retain(|path| available.remove(path) || *path == current);
+            let mut additions: Vec<_> = available.into_iter().collect();
+            additions.shuffle(&mut rand::rng());
+            self.files.extend(additions);
+        } else {
+            if let Err(at) = available.binary_search(&current) {
+                available.insert(at, current.clone());
+            }
+            self.files = available;
+        }
+        self.current = self
+            .files
+            .iter()
+            .position(|path| *path == current)
+            .expect("Current clip remains in the playlist");
+    }
+
+    fn indicate_seek(&mut self, seconds: i64) {
+        let now = Instant::now();
+        let previous = self
+            .seek_hint
+            .as_ref()
+            .filter(|hint| now < hint.hide_at)
+            .map_or(0, |hint| hint.seconds);
+        self.seek_hint = Some(SeekHint {
+            seconds: previous.saturating_add(seconds),
+            resume_at: now + SEEK_SETTLE,
+            hide_at: now + SEEK_HINT_DURATION,
+        });
+    }
+
+    fn overlay(&self) -> Option<String> {
+        if let Some(hint) = &self.seek_hint {
+            Some(format!("{:+}", hint.seconds))
+        } else {
+            self.paused.then(|| "||".to_owned())
+        }
     }
 }
 
@@ -119,7 +190,43 @@ impl App {
     }
 
     pub fn replace_catalog(&mut self, catalog: Arc<Catalog>) {
+        let selected_path = if let Page::Library {
+            directory,
+            selected,
+        } = &self.page
+        {
+            self.entries(directory)
+                .get(*selected)
+                .map(|(path, _)| (*path).clone())
+        } else {
+            None
+        };
         self.catalog = catalog;
+        if let Page::Library {
+            directory,
+            selected,
+        } = &self.page
+        {
+            let entries = self.entries(directory);
+            let selected = selected_path
+                .and_then(|path| entries.iter().position(|(entry, _)| **entry == path))
+                .unwrap_or_else(|| (*selected).min(entries.len().saturating_sub(1)));
+            self.page = Page::Library {
+                directory: directory.clone(),
+                selected,
+            };
+        }
+        if let Some(playing) = &mut self.playing {
+            let directory = match &playing.playlist {
+                Playlist::Single => {
+                    self.dirty = true;
+                    return;
+                }
+                Playlist::Directory(directory) => Some(directory.as_path()),
+                Playlist::Shuffle => None,
+            };
+            playing.update_playlist(ready_files(&self.catalog, directory));
+        }
         self.dirty = true;
     }
 
@@ -131,6 +238,8 @@ impl App {
             || self.config.video_fps != config.video_fps)
             && let Some(playing) = &mut self.playing
         {
+            playing.last_frame = None;
+            playing.seek_hint = None;
             playing.restart();
         }
         self.config = config;
@@ -171,32 +280,18 @@ impl App {
             .collect()
     }
 
-    fn playlist(&self, directory: Option<&Path>) -> Vec<PathBuf> {
-        self.catalog
-            .videos
-            .iter()
-            .filter(|(path, video)| {
-                matches!(video.status, Status::Ready(_))
-                    && directory.is_none_or(|dir| path.parent() == Some(dir))
-            })
-            .map(|(path, _)| path.clone())
-            .collect()
-    }
-
-    fn start(&mut self, files: Vec<PathBuf>, random: bool) {
+    fn start(&mut self, files: Vec<PathBuf>, playlist: Playlist) {
         if files.is_empty() {
-            self.show("НЕТ ГОТОВЫХ ВИДЕО");
+            self.show("Нет готовых видео");
         } else {
-            self.playing = Some(Playback::new(files, random));
+            self.playing = Some(Playback::new(files, playlist));
             self.discontinuity();
         }
     }
 
     pub fn action(&mut self, action: Action) -> bool {
         self.dirty = true;
-        if self.message.is_some() {
-            return false;
-        }
+        self.message = None;
         if let Some(playing) = &mut self.playing {
             match action {
                 Action::Long => {
@@ -219,19 +314,18 @@ impl App {
                         },
                     );
                     if duration.is_some_and(|end| position >= end) {
-                        playing.advance();
+                        if !playing.advance(&self.catalog) {
+                            self.playing = None;
+                            self.show("Нет готовых видео");
+                            return false;
+                        }
                     } else {
                         playing.position = position;
                         playing.restart();
                     }
-                    playing.overlay = Some((
-                        format!(
-                            "{}{}",
-                            if forward { '+' } else { '-' },
-                            self.config.seek_seconds
-                        ),
-                        Instant::now() + Duration::from_millis(500),
-                    ));
+                    playing.indicate_seek(
+                        i64::from(self.config.seek_seconds) * if forward { 1 } else { -1 },
+                    );
                     self.discontinuity();
                 }
                 Action::Double => {}
@@ -250,7 +344,7 @@ impl App {
                             selected: 0,
                         }
                     }
-                    1 => self.start(self.playlist(None), true),
+                    1 => self.start(ready_files(&self.catalog, None), Playlist::Shuffle),
                     _ => self.page = Page::Actions(0),
                 },
                 Action::Double => {}
@@ -289,9 +383,10 @@ impl App {
                                         selected: 0,
                                     }
                                 }
-                                (Action::Double, true) => {
-                                    self.start(self.playlist(Some(&path)), false)
-                                }
+                                (Action::Double, true) => self.start(
+                                    ready_files(&self.catalog, Some(&path)),
+                                    Playlist::Directory(path),
+                                ),
                                 (Action::Double, false) => {
                                     self.page = Page::Details { path, selected }
                                 }
@@ -299,9 +394,9 @@ impl App {
                                     if self.catalog.videos.get(&path).is_some_and(|entry| {
                                         matches!(entry.status, Status::Ready(_))
                                     }) {
-                                        self.start(vec![path], false);
+                                        self.start(vec![path], Playlist::Single);
                                     } else {
-                                        self.show("НЕДОСТУПНО");
+                                        self.show("Недоступно");
                                     }
                                 }
                                 _ => unreachable!(),
@@ -334,7 +429,7 @@ impl App {
                 }
                 Action::Long => self.page = Page::Main(2),
                 Action::One if selected == 0 => {
-                    self.show("ОБНОВЛЕНИЕ СПИСКА");
+                    self.show("Обновление списка");
                     return true;
                 }
                 Action::One => self.page = Page::Splash,
@@ -356,14 +451,19 @@ impl App {
         {
             let mut changed = self.dirty;
             if playing
-                .overlay
+                .seek_hint
                 .as_ref()
-                .is_some_and(|(_, until)| now >= *until)
+                .is_some_and(|hint| now >= hint.hide_at && !playing.waiting_for_frame)
             {
-                playing.overlay = None;
+                playing.seek_hint = None;
                 changed = true;
             }
-            if !playing.paused || playing.last_frame.is_none() {
+            if (!playing.paused || playing.waiting_for_frame)
+                && playing
+                    .seek_hint
+                    .as_ref()
+                    .is_none_or(|hint| now >= hint.resume_at)
+            {
                 if playing.decoder.is_none() {
                     playing.decoder = Some(Decoder::start(
                         self.config.root.join(playing.current_path()),
@@ -380,6 +480,12 @@ impl App {
                     .try_recv()
                 {
                     Ok(Ok(frame)) => {
+                        if playing.waiting_for_frame
+                            && let Some(hint) = &mut playing.seek_hint
+                        {
+                            hint.hide_at = now + SEEK_HINT_DURATION;
+                        }
+                        playing.waiting_for_frame = false;
                         if !playing.paused {
                             playing.position += 1.0 / f64::from(self.config.video_fps);
                         }
@@ -389,12 +495,12 @@ impl App {
                     }
                     Err(TryRecvError::Empty) => {}
                     Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                        playing.failed += usize::from(playing.last_frame.is_none());
-                        if playing.failed == playing.files.len() {
+                        playing.failed += usize::from(playing.waiting_for_frame);
+                        if playing.failed >= playing.files.len() || !playing.advance(&self.catalog)
+                        {
                             self.playing = None;
-                            self.show("НЕТ ДАННЫХ");
+                            self.show("Нет данных");
                         } else {
-                            playing.advance();
                             self.discontinuity();
                         }
                         return None;
@@ -410,10 +516,8 @@ impl App {
                     geometry,
                     pixels: &mut pixels,
                 };
-                if let Some((text, _)) = &playing.overlay {
-                    canvas.overlay(text);
-                } else if playing.paused {
-                    canvas.overlay("||");
+                if let Some(text) = playing.overlay() {
+                    canvas.overlay(&text);
                 }
                 self.dirty = false;
                 return Some(Frame {
@@ -449,11 +553,15 @@ impl App {
             canvas.center(message, usize::from(geometry.height).saturating_sub(7) / 2);
             return;
         }
-        if self.playing.is_some() {
-            canvas.center(
-                "ЗАГРУЗКА",
-                usize::from(geometry.height).saturating_sub(7) / 2,
-            );
+        if let Some(playing) = &self.playing {
+            if let Some(text) = playing.overlay() {
+                canvas.overlay(&text);
+            } else {
+                canvas.center(
+                    "Загрузка",
+                    usize::from(geometry.height).saturating_sub(7) / 2,
+                );
+            }
             return;
         }
         match &self.page {
@@ -474,14 +582,14 @@ impl App {
                 }
             }
             Page::Main(selected) => canvas.menu(
-                "МЕНЮ",
-                &["БИБЛИОТЕКА".into(), "РАНДОМ".into(), "ДЕЙСТВИЯ".into()],
+                "Меню",
+                &[("Библиотека", None), ("Рандом", None), ("Действия", None)],
                 *selected,
                 self.config.items_per_page,
             ),
             Page::Actions(selected) => canvas.menu(
-                "ДЕЙСТВИЯ",
-                &["ОБНОВИТЬ СПИСОК".into(), "ИНФОРМАЦИЯ".into()],
+                "Действия",
+                &[("Обновить список", None), ("Информация", None)],
                 *selected,
                 self.config.items_per_page,
             ),
@@ -495,28 +603,26 @@ impl App {
                     .map(|(path, folder)| {
                         let name = label(path);
                         if folder {
-                            return format!("[{name}]");
+                            return (name, Some(Icon::Folder));
                         }
                         let status = self.catalog.videos[path].status;
-                        format!(
-                            "{} {name}",
-                            match status {
-                                Status::Ready(info) if info.duration.is_none() => "!",
-                                Status::Ready(_) => "+",
-                                Status::Pending => ".",
-                                Status::Error => "-",
-                            }
-                        )
+                        let icon = match status {
+                            Status::Ready(info) if info.duration.is_none() => Icon::Warning,
+                            Status::Ready(_) => Icon::Ready,
+                            Status::Pending => Icon::Pending,
+                            Status::Error => Icon::Error,
+                        };
+                        (name, Some(icon))
                     })
                     .collect();
                 let title = if directory.as_os_str().is_empty() {
-                    "БИБЛИОТЕКА".into()
+                    "Библиотека".into()
                 } else {
                     label(directory)
                 };
                 canvas.menu(&title, &rows, *selected, self.config.items_per_page);
                 if rows.is_empty() {
-                    canvas.text(2, 12, "НЕТ ВИДЕО", true);
+                    canvas.text(2, 12, "Нет видео", true);
                 }
             }
             Page::Details { path, .. } => {
@@ -524,23 +630,35 @@ impl App {
                 match self.catalog.videos.get(path).map(|entry| entry.status) {
                     Some(Status::Ready(info)) => {
                         let status = if info.duration.is_some() {
-                            "ГОТОВО"
+                            "Готово"
                         } else {
-                            "НЕТ ДЛИТЕЛЬНОСТИ"
+                            "Нет длительности"
                         };
                         canvas.text(2, 12, status, true);
                         canvas.text(2, 23, &format!("{}X{}", info.width, info.height), true);
                         if let Some(secs) = info.duration {
-                            canvas.text(2, 34, &format!("{:.0} СЕК", secs), true);
+                            canvas.text(2, 34, &format!("{:.0} сек", secs), true);
                         }
                     }
-                    Some(Status::Pending) => canvas.text(2, 12, "ОЖИДАНИЕ", true),
-                    _ => canvas.text(2, 12, "ОШИБКА", true),
+                    Some(Status::Pending) => canvas.text(2, 12, "Ожидание", true),
+                    _ => canvas.text(2, 12, "Ошибка", true),
                 }
                 canvas.text(2, 45, &format!("FPS: {}", self.config.video_fps), true);
             }
         }
     }
+}
+
+fn ready_files(catalog: &Catalog, directory: Option<&Path>) -> Vec<PathBuf> {
+    catalog
+        .videos
+        .iter()
+        .filter(|(path, video)| {
+            matches!(video.status, Status::Ready(_))
+                && directory.is_none_or(|dir| path.parent() == Some(dir))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 fn label(path: &Path) -> String {
@@ -565,6 +683,49 @@ fn turn(selected: usize, total: usize, action: Action) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshed_playlists_keep_the_current_clip_and_include_added_files() {
+        for source in [
+            Playlist::Directory(PathBuf::from("Films")),
+            Playlist::Shuffle,
+        ] {
+            let current = PathBuf::from("Films/first.mp4");
+            let added = PathBuf::from("Films/second.mp4");
+            let mut playing = Playback::new(vec![current.clone()], source);
+            playing.position = 15.0;
+
+            playing.update_playlist(vec![current.clone(), added.clone()]);
+
+            assert_eq!(playing.current_path(), current);
+            assert_eq!(playing.position, 15.0);
+            assert_eq!(playing.files, vec![current, added]);
+        }
+    }
+
+    #[tokio::test]
+    async fn seeking_keeps_the_preview_and_draws_an_accumulated_center_label() {
+        let settings = pepeunit_client::Settings::default();
+        let config = Config::read(&settings, Path::new(".")).unwrap();
+        let geometry = config.geometry;
+        let mut app = App::new(config, Arc::new(Catalog::default()));
+        app.start(vec![PathBuf::from("film.mp4")], Playlist::Single);
+        let playing = app.playing.as_mut().unwrap();
+        playing.position = 20.0;
+        playing.last_frame = Some(vec![u8::MAX; geometry.packed_len()]);
+        playing.waiting_for_frame = false;
+
+        app.action(Action::Right);
+        app.action(Action::Right);
+
+        let frame = app.frame().unwrap();
+        let playing = app.playing.as_ref().unwrap();
+        assert_eq!(playing.position, 30.0);
+        assert_eq!(playing.overlay().as_deref(), Some("+10"));
+        assert!(playing.decoder.is_none());
+        assert_eq!(frame.pixels[0], u8::MAX);
+        assert!(frame.pixels[4 * 128 + 52] != u8::MAX);
+    }
 
     #[test]
     fn preserves_encoder_wire_and_wraparound() {

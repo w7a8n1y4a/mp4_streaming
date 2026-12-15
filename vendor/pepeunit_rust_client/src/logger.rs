@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::sync::Mutex;
 
 use crate::{Result, SettingsHandle, file_manager};
 
@@ -32,16 +32,6 @@ impl LogLevel {
             "Error" => Self::Error,
             "Critical" => Self::Critical,
             _ => Self::Info,
-        }
-    }
-
-    fn console_name(self) -> &'static str {
-        match self {
-            Self::Debug => "DEBUG",
-            Self::Info => "INFO",
-            Self::Warning => "WARNING",
-            Self::Error => "ERROR",
-            Self::Critical => "CRITICAL",
         }
     }
 }
@@ -78,7 +68,6 @@ struct LogFile {
     path: PathBuf,
     settings: SettingsHandle,
     console: bool,
-    started_at: Instant,
     journal: Arc<Mutex<Journal>>,
     delivery: Mutex<()>,
     publish: Option<LogPublisher>,
@@ -88,21 +77,19 @@ impl Logger {
     const TEXT_BYTES: usize = 4096;
 
     pub fn new(path: impl Into<PathBuf>, settings: SettingsHandle, console: bool) -> Self {
-        Self::with_publisher(path.into(), settings, console, Instant::now(), None)
+        Self::with_publisher(path.into(), settings, console, None)
     }
 
     pub(crate) fn with_publisher(
         path: PathBuf,
         settings: SettingsHandle,
         console: bool,
-        started_at: Instant,
         publish: Option<LogPublisher>,
     ) -> Self {
         Self(Arc::new(LogFile {
             path,
             settings,
             console,
-            started_at,
             journal: Arc::new(Mutex::new(Journal::default())),
             delivery: Mutex::new(()),
             publish,
@@ -143,7 +130,6 @@ impl Logger {
             },
             " ",
         );
-        let uptime = self.0.started_at.elapsed().as_millis();
         let entry = LogEntry {
             level,
             text: bounded_text(format!("{component}: {message}")),
@@ -158,8 +144,10 @@ impl Logger {
         let log = self.clone();
         let mut journal = self.0.journal.clone().lock_owned().await;
         let (entry, stored) = tokio::task::spawn_blocking(move || {
-            if log.0.console {
-                let _ = writeln!(stdout().lock(), "{}", console_line(uptime, &entry));
+            if log.0.console
+                && let Ok(line) = serde_json::to_string(&entry)
+            {
+                let _ = writeln!(stdout().lock(), "{line}");
             }
             let result = if settings.pu_max_log_length == 0 {
                 journal.pending.clear();
@@ -321,10 +309,6 @@ fn clock_unset(time: &DateTime<Utc>) -> bool {
     time.timestamp() < 1_577_836_800
 }
 
-fn console_line(uptime: u128, entry: &LogEntry) -> String {
-    format!("{uptime} ms {} {}", entry.level.console_name(), entry.text)
-}
-
 fn bounded_text(mut text: String) -> String {
     let mut end = text.len().min(Logger::TEXT_BYTES);
     while !text.is_char_boundary(end) {
@@ -339,17 +323,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn console_and_mqtt_log_formats_preserve_their_own_level_and_time() {
+    fn structured_log_preserves_utc_time_severity_and_message() {
         let entry = LogEntry {
             level: LogLevel::Info,
             text: "mqtt: connected".into(),
-            create_datetime: unknown_datetime(),
+            create_datetime: "2026-01-01T12:00:00Z".parse().unwrap(),
         };
-        assert_eq!(console_line(1234, &entry), "1234 ms INFO mqtt: connected");
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"level":"Info","text":"mqtt: connected"})
+            serde_json::json!({
+                "level":"Info",
+                "text":"mqtt: connected",
+                "create_datetime":"2026-01-01T12:00:00Z"
+            })
         );
         assert_eq!(serde_json::from_value::<LogEntry>(json).unwrap(), entry);
     }
@@ -373,7 +360,6 @@ mod tests {
             folder.path().join("log.ndjson"),
             SettingsHandle::new(crate::Settings::default()),
             false,
-            Instant::now(),
             Some(publisher),
         );
         logger.info("sent live").await.unwrap();

@@ -104,7 +104,6 @@ impl ClientBuilder {
                     log_path,
                     settings.clone(),
                     self.console_log,
-                    started_at,
                     publish,
                 ),
                 settings,

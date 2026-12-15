@@ -13,6 +13,7 @@ use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
+    time::{Interval, MissedTickBehavior, interval},
 };
 
 #[tokio::main]
@@ -61,12 +62,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let (actions, mut control) = mpsc::channel(32);
     client.set_mqtt_input_handler(move |client, message| {
-        if client.io_topics().input_name(&message.topic) == Some("encoder_action")
-            && let Some(action) = Action::parse(&message.payload)
-        {
-            let _ = actions.try_send(action);
+        let action = if client.io_topics().input_name(&message.topic) == Some("encoder_action") {
+            Action::parse(&message.payload)
+        } else {
+            None
+        };
+        let actions = actions.clone();
+        async move {
+            if let Some(action) = action {
+                let _ = actions.send(action).await;
+            }
+            Ok(())
         }
-        async { Ok(()) }
     })?;
 
     let (indexed, mut catalog) = watch::channel(Arc::new(Catalog::default()));
@@ -90,8 +97,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_client = client.clone();
     let mut state_cycle = tokio::spawn(async move { state_client.run_main_cycle().await });
     let mut app = App::new(initial, catalog.borrow_and_update().clone());
-    let clock = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(clock);
+    let mut fps = app.fps();
+    let mut clock = frame_clock(fps);
     let result = loop {
         let paint_now = tokio::select! {
             result = &mut interrupt => break result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) }),
@@ -107,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     indexer = start_index(&next.root, &indexed, &rescan_state);
                 }
                 app.reconfigure(next);
-                true
+                false
             },
             Ok(()) = catalog.changed() => {
                 app.replace_catalog(catalog.borrow_and_update().clone());
@@ -117,15 +124,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if app.action(action) { rescan.send_modify(|revision| *revision = revision.wrapping_add(1)); }
                 false
             },
-            () = &mut clock => true,
+            _ = clock.tick() => true,
         };
-        if paint_now {
-            if let Some(frame) = app.frame() {
-                rendered.send_replace(Some(Arc::new(frame)));
-            }
-            clock.as_mut().reset(
-                tokio::time::Instant::now() + Duration::from_secs_f64(1.0 / f64::from(app.fps())),
-            );
+        if paint_now && let Some(frame) = app.frame() {
+            rendered.send_replace(Some(Arc::new(frame)));
+        }
+        let next_fps = app.fps();
+        if next_fps != fps {
+            fps = next_fps;
+            clock = frame_clock(fps);
         }
     };
     drop(app);
@@ -140,6 +147,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     result?;
     disconnect?;
     Ok(())
+}
+
+fn frame_clock(fps: u32) -> Interval {
+    let mut clock = interval(Duration::from_secs_f64(1.0 / f64::from(fps)));
+    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    clock
 }
 
 fn start_index(

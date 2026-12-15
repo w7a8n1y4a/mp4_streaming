@@ -21,6 +21,8 @@ const MAX_DEPTH: usize = 32;
 const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(15);
+const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+const DECODE_BUFFER_FRAMES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoInfo {
@@ -120,13 +122,12 @@ pub async fn index(
         else {
             return;
         };
-        if !force {
-            for (path, video) in &mut scanned.videos {
-                if let Some(previous) = catalog.videos.get(path)
-                    && previous.fingerprint == video.fingerprint
-                {
-                    video.status = previous.status;
-                }
+        for (path, video) in &mut scanned.videos {
+            if let Some(previous) = catalog.videos.get(path)
+                && previous.fingerprint == video.fingerprint
+                && !(force && previous.status == Status::Error)
+            {
+                video.status = previous.status;
             }
         }
         if catalog != scanned {
@@ -161,7 +162,7 @@ pub async fn index(
         }
         force = tokio::select! {
             result = refresh.changed() => if result.is_ok() { true } else { return },
-            _ = tokio::time::sleep(Duration::from_secs(10)) => false,
+            _ = tokio::time::sleep(RESCAN_INTERVAL) => false,
         };
     }
 }
@@ -247,7 +248,7 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn start(path: PathBuf, seek: f64, geometry: Geometry, fps: u32) -> Self {
-        let (deliver, frames) = mpsc::channel(2);
+        let (deliver, frames) = mpsc::channel(DECODE_BUFFER_FRAMES);
         let task = tokio::spawn(async move {
             if let Err(error) = decode(&path, seek, geometry, fps, &deliver).await {
                 let _ = deliver.send(Err(error)).await;
