@@ -72,22 +72,8 @@ for tool in ffmpeg ffprobe; do
     fi
 done
 
-create_tar() {
-    local directory=$1
-    shift
-    tar --format=ustar --mtime=@0 --owner=0 --group=0 -C "$directory" -cf - "$@"
-}
-
-create_tar "$ffmpeg_dir" ffmpeg ffprobe | xz -6 -T1 -c > "$build_dir/media.tar.xz"
+tar --format=ustar --mtime=@0 --owner=0 --group=0 -C "$ffmpeg_dir" -cf - ffmpeg ffprobe |
+    xz -6 -T1 -c > "$build_dir/media.tar.xz"
 install -m 644 /etc/ssl/certs/ca-certificates.crt "$build_dir/ca-certificates.crt"
 
-install -m 644 "$ffmpeg_dir/COPYING.LGPLv2.1" "$sources/ffmpeg-COPYING.LGPLv2.1"
-install -m 644 "$ffmpeg_dir/LICENSE.md" "$sources/ffmpeg-LICENSE.md"
-install -m 644 "$dav1d_dir/COPYING" "$sources/dav1d-COPYING"
-install -m 755 "$0" "$sources/build-portable-media.sh"
-create_tar "$sources" "$ffmpeg_archive" "$dav1d_archive" SHA256SUMS \
-    ffmpeg-COPYING.LGPLv2.1 ffmpeg-LICENSE.md dav1d-COPYING build-portable-media.sh \
-    > "$build_dir/mp4-streaming-media-sources.tar"
-
-mv -- "$build_dir/media.tar.xz" "$build_dir/ca-certificates.crt" \
-    "$build_dir/mp4-streaming-media-sources.tar" "$output_dir/"
+mv -- "$build_dir/media.tar.xz" "$build_dir/ca-certificates.crt" "$output_dir/"

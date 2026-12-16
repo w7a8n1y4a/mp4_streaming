@@ -6,7 +6,6 @@ STRIP ?= strip
 ASSET := mp4-streaming-linux-amd64.bin
 PORTABLE_TARGET := x86_64-unknown-linux-musl
 PORTABLE_BUNDLE_DIR := $(abspath $(CARGO_TARGET_DIR)/portable-bundle)
-PORTABLE_SOURCES := mp4-streaming-media-sources.tar
 
 .PHONY: build release portable-release test
 
@@ -28,7 +27,6 @@ portable-release:
 	readelf -dW "dist/.$(ASSET).tmp" > "$(PORTABLE_BUNDLE_DIR)/dynamic-section"
 	awk '$$1 == "INTERP" { exit 1 }' "$(PORTABLE_BUNDLE_DIR)/program-headers"
 	awk '$$2 == "(NEEDED)" { exit 1 }' "$(PORTABLE_BUNDLE_DIR)/dynamic-section"
-	install -m644 "$(PORTABLE_BUNDLE_DIR)/$(PORTABLE_SOURCES)" "dist/$(PORTABLE_SOURCES)"
 	mv -f "dist/.$(ASSET).tmp" "dist/$(ASSET)"
 
 test:

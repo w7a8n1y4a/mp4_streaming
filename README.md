@@ -29,7 +29,7 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
 If a video shows an error, check the process's standard error for details from `ffprobe` or `ffmpeg`.
 On systems that disallow executable memory files, the Unit extracts the tools to a temporary directory. Set `TMPDIR` to a writable directory that allows executable files if the system default prevents execution.
 
-The release uses [FFmpeg](https://ffmpeg.org/) and [dav1d](https://code.videolan.org/videolan/dav1d). The companion `mp4-streaming-media-sources.tar` release asset contains their exact sources, license notices, and build recipe.
+The release bundles FFmpeg and dav1d. Their source archives include the licenses, and the build script specifies the exact configuration. [FFmpeg 9.1 source](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) · [dav1d 1.5.3 source](https://download.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz) · [Build script](ci/build-portable-media.sh)
 
 ## Environment
 
