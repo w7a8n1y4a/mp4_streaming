@@ -114,12 +114,22 @@ impl PepeunitRestClient {
     const ERROR_BYTES: usize = 16 * 1024;
 
     pub fn new() -> Result<Self> {
-        let http = Client::builder()
+        Ok(Self::with_http_client(Self::http_builder().build()?))
+    }
+
+    #[cfg(feature = "additional-ca")]
+    pub fn with_additional_roots(pem: &[u8]) -> Result<Self> {
+        let http = Self::http_builder()
+            .tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem)?)
+            .build()?;
+        Ok(Self::with_http_client(http))
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
+        Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self::with_http_client(http))
     }
 
     /// The supplied client must disable automatic redirects for authenticated requests.

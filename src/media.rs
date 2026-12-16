@@ -1,4 +1,4 @@
-use crate::frame::Geometry;
+use crate::{frame::Geometry, runtime::MediaTools};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,6 +106,7 @@ fn discover(root: &Path) -> Catalog {
 
 pub async fn index(
     root: PathBuf,
+    tools: Arc<MediaTools>,
     mut refresh: watch::Receiver<u64>,
     update: watch::Sender<Arc<Catalog>>,
 ) {
@@ -145,7 +146,13 @@ pub async fn index(
             for path in paths {
                 let source = root.join(&path);
                 let status = tokio::select! {
-                    result = probe(&source) => result.map_or(Status::Error, Status::Ready),
+                    result = probe(&source, &tools) => match result {
+                        Ok(info) => Status::Ready(info),
+                        Err(error) => {
+                            eprintln!("ffprobe failed for {}: {error}", source.display());
+                            Status::Error
+                        }
+                    },
                     change = refresh.changed() => {
                         if change.is_err() { return; }
                         force = true;
@@ -182,10 +189,10 @@ struct Format {
     duration: Option<String>,
 }
 
-pub async fn probe(path: &Path) -> Option<VideoInfo> {
+async fn probe(path: &Path, tools: &MediaTools) -> io::Result<VideoInfo> {
     const LIMIT: usize = 4096;
     timeout(PROBE_TIMEOUT, async {
-        let mut child = Command::new("ffprobe")
+        let mut child = Command::new(&tools.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -203,42 +210,50 @@ pub async fn probe(path: &Path) -> Option<VideoInfo> {
             ])
             .arg(path)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()
-            .ok()?;
+            .spawn()?;
         let mut json = Vec::new();
         child
             .stdout
-            .take()?
+            .take()
+            .ok_or_else(|| io::Error::other("ffprobe output unavailable"))?
             .take((LIMIT + 1) as u64)
             .read_to_end(&mut json)
-            .await
-            .ok()?;
-        if json.len() > LIMIT || !child.wait().await.ok()?.success() {
-            return None;
+            .await?;
+        if json.len() > LIMIT {
+            return Err(io::Error::other("ffprobe output exceeded the size limit"));
         }
-        let result: Probe = serde_json::from_slice(&json).ok()?;
-        let stream = result.streams.first()?;
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(io::Error::other(format!("ffprobe exited with {status}")));
+        }
+        let result: Probe = serde_json::from_slice(&json)?;
+        let stream = result
+            .streams
+            .first()
+            .ok_or_else(|| io::Error::other("file has no video stream"))?;
         let pixels = u64::from(stream.width) * u64::from(stream.height);
         if pixels == 0 || pixels > MAX_SOURCE_PIXELS {
-            return None;
+            return Err(io::Error::other(format!(
+                "unsupported video dimensions {}x{}",
+                stream.width, stream.height
+            )));
         }
         let duration = result
             .format
             .duration
             .and_then(|text| text.parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0);
-        Some(VideoInfo {
+        Ok(VideoInfo {
             width: stream.width,
             height: stream.height,
             duration,
         })
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ffprobe timed out"))?
 }
 
 pub struct Decoder {
@@ -247,10 +262,17 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn start(path: PathBuf, seek: f64, geometry: Geometry, fps: u32) -> Self {
+    pub fn start(
+        path: PathBuf,
+        seek: f64,
+        geometry: Geometry,
+        fps: u32,
+        tools: Arc<MediaTools>,
+    ) -> Self {
         let (deliver, frames) = mpsc::channel(DECODE_BUFFER_FRAMES);
         let task = tokio::spawn(async move {
-            if let Err(error) = decode(&path, seek, geometry, fps, &deliver).await {
+            if let Err(error) = decode(&path, seek, geometry, fps, &tools, &deliver).await {
+                eprintln!("ffmpeg failed for {}: {error}", path.display());
                 let _ = deliver.send(Err(error)).await;
             }
         });
@@ -269,13 +291,14 @@ async fn decode(
     seek: f64,
     geometry: Geometry,
     fps: u32,
+    tools: &MediaTools,
     deliver: &mpsc::Sender<io::Result<Vec<u8>>>,
 ) -> io::Result<()> {
     let filter = format!(
         "fps={fps},scale={}:{}:flags=area,format=gray",
         geometry.width, geometry.height
     );
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(&tools.ffmpeg)
         .args([
             "-nostdin",
             "-hide_banner",
@@ -301,7 +324,7 @@ async fn decode(
             "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
@@ -334,7 +357,7 @@ async fn decode(
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other("FFmpeg could not decode this file"))
+        Err(io::Error::other(format!("ffmpeg exited with {status}")))
     }
 }
 
@@ -426,28 +449,18 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    #[cfg_attr(
+        not(feature = "portable"),
+        ignore = "requires ffmpeg and ffprobe on PATH"
+    )]
     async fn opens_and_seeks_a_real_mp4_without_a_disk_cache() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("test.mp4");
-        let generated = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=white:s=64x48:r=20:d=2",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&path)
-            .status()
-            .await
-            .unwrap();
-        assert!(generated.success());
-        let info = probe(&path).await.unwrap();
+        fs::write(&path, include_bytes!("../assets/playback-test.mp4")).unwrap();
+        let tools = Arc::new(MediaTools::load().unwrap());
+        #[cfg(feature = "portable")]
+        assert!(tools.ffprobe.is_absolute() && tools.ffmpeg.is_absolute());
+        let info = probe(&path, &tools).await.unwrap();
         assert_eq!(
             (info.width, info.height, info.duration),
             (64, 48, Some(2.0))
@@ -456,7 +469,7 @@ mod tests {
             width: 32,
             height: 25,
         };
-        let mut decode = Decoder::start(path, 1.0, geometry, 20);
+        let mut decode = Decoder::start(path, 1.0, geometry, 20, tools);
         let frame = timeout(Duration::from_secs(5), decode.frames.recv())
             .await
             .unwrap()

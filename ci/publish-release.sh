@@ -4,16 +4,18 @@ set -euo pipefail
 : "${CI_API_V4_URL:?}" "${CI_PROJECT_ID:?}" "${CI_JOB_ID:?}" "${CI_JOB_TOKEN:?}"
 : "${CI_COMMIT_TAG:?}" "${CI_COMMIT_REF_SLUG:?}"
 
-asset=mp4-streaming-linux-amd64.bin
-if [[ ! -s "dist/$asset" ]]; then
-    printf 'Missing release executable: dist/%s\n' "$asset" >&2
-    exit 1
-fi
+assets=(mp4-streaming-linux-amd64.bin mp4-streaming-media-sources.tar)
+for asset in "${assets[@]}"; do
+    if [[ ! -s "dist/$asset" ]]; then
+        printf 'Missing release asset: dist/%s\n' "$asset" >&2
+        exit 1
+    fi
+done
 
 project_url="${CI_API_V4_URL%/}/projects/$CI_PROJECT_ID"
 tag_uri=$(jq -nr --arg tag "$CI_COMMIT_TAG" '$tag | @uri')
 release_url="$project_url/releases/$tag_uri"
-package_url="$project_url/packages/generic/mp4-streaming/0.0.${CI_JOB_ID}-tag-${CI_COMMIT_REF_SLUG}/$asset"
+package_url="$project_url/packages/generic/mp4-streaming/0.0.${CI_JOB_ID}-tag-${CI_COMMIT_REF_SLUG}"
 response=$(mktemp)
 trap 'rm -f -- "$response"' EXIT
 
@@ -39,20 +41,28 @@ else
     ((status == 3)) || exit "$status"
 fi
 
-request PUT "$package_url" --upload-file "dist/$asset"
-link=$(jq -cn --arg name "$asset" --arg url "$package_url" '{name: $name, url: $url, link_type: "package"}')
+for asset in "${assets[@]}"; do
+    request PUT "$package_url/$asset" --upload-file "dist/$asset"
+done
+
+links=$(jq -cn --arg url "$package_url" --args \
+    '$ARGS.positional | map({name: ., url: ($url + "/" + .), link_type: "package"})' "${assets[@]}")
 json_header='Content-Type: application/json'
 if [[ -z "$current_links" ]]; then
-    payload=$(jq -cn --arg tag "$CI_COMMIT_TAG" --argjson link "$link" \
-        '{tag_name: $tag, name: $tag, assets: {links: [$link]}}')
+    description='The Linux amd64 executable includes [FFmpeg](https://ffmpeg.org/) and dav1d. Their corresponding sources and build recipe are in `mp4-streaming-media-sources.tar`.'
+    payload=$(jq -cn --arg tag "$CI_COMMIT_TAG" --arg description "$description" --argjson links "$links" \
+        '{tag_name: $tag, name: $tag, description: $description, assets: {links: $links}}')
     request POST "$project_url/releases" --header "$json_header" --data "$payload"
     exit
 fi
 
-link_id=$(jq -r --arg name "$asset" '.[] | select(.name == $name) | .id' <<< "$current_links")
 link_url="$release_url/assets/links"
-if [[ -n "$link_id" ]]; then
-    request PUT "$link_url/$link_id" --header "$json_header" --data "$link"
-else
-    request POST "$link_url" --header "$json_header" --data "$link"
-fi
+for asset in "${assets[@]}"; do
+    link=$(jq -ce --arg name "$asset" '.[] | select(.name == $name)' <<< "$links")
+    link_id=$(jq -r --arg name "$asset" '.[] | select(.name == $name) | .id' <<< "$current_links")
+    if [[ -n "$link_id" ]]; then
+        request PUT "$link_url/$link_id" --header "$json_header" --data "$link"
+    else
+        request POST "$link_url" --header "$json_header" --data "$link"
+    fi
+done

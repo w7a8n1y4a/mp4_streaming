@@ -14,16 +14,24 @@ build:
   stage: build
   script:
     - |
-      docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+      docker run --rm --platform linux/amd64 \
         --env CARGO_HOME=/tmp/cargo --env HOME=/tmp \
+        --env OPENSSL_STATIC=1 --env OPENSSL_LIB_DIR=/usr/lib --env OPENSSL_INCLUDE_DIR=/usr/include \
+        --env 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-feature=+crt-static' \
         --mount "type=bind,source=$CI_PROJECT_DIR,target=/workspace" \
-        --workdir /workspace rust:1.100.1-trixie \
-        make test release
+        --workdir /workspace rust:1.100.1-alpine3.24 \
+        sh -euc '
+          apk add --no-cache bash build-base ca-certificates curl linux-headers meson nasm ninja \
+            openssl-dev openssl-libs-static pkgconf su-exec tar xz
+          exec su-exec "$1:$2" make portable-release
+        ' -- "$(id -u)" "$(id -g)"
       test -x dist/mp4-streaming-linux-amd64.bin
+      test -s dist/mp4-streaming-media-sources.tar
   artifacts:
     name: "mp4-streaming-$CI_COMMIT_REF_SLUG-linux-amd64"
     paths:
       - dist/mp4-streaming-linux-amd64.bin
+      - dist/mp4-streaming-media-sources.tar
     expire_in: 1 month
 
 publish:

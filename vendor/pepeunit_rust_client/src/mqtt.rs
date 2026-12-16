@@ -128,6 +128,7 @@ pub trait MqttTransport: Send + Sync {
 
 pub struct PepeunitMqttClient {
     options: MqttOptions,
+    tls_transport: Option<Transport>,
     subscriptions: watch::Sender<Subscriptions>,
     subscription_update: Mutex<()>,
     session: RwLock<Option<Session>>,
@@ -142,13 +143,34 @@ impl PepeunitMqttClient {
     pub fn new(options: MqttOptions) -> Self {
         Self {
             options,
+            tls_transport: None,
             subscriptions: watch::Sender::new(BTreeMap::new()),
             subscription_update: Mutex::new(()),
             session: RwLock::new(None),
         }
     }
 
-    fn broker_options(config: &Settings, tls: MqttTls) -> Result<BrokerOptions> {
+    #[cfg(feature = "additional-ca")]
+    pub fn with_additional_roots(options: MqttOptions, pem: &[u8]) -> Result<Self> {
+        let mut builder = native_tls::TlsConnector::builder();
+        for certificate in openssl::x509::X509::stack_from_pem(pem)? {
+            builder.add_root_certificate(
+                native_tls::Certificate::from_der(&certificate.to_der()?).map_err(mqtt_error)?,
+            );
+        }
+        let connector = builder.build().map_err(mqtt_error)?;
+        let mut mqtt = Self::new(options);
+        mqtt.tls_transport = Some(Transport::tls_with_config(
+            rumqttc::TlsConfiguration::NativeConnector(connector),
+        ));
+        Ok(mqtt)
+    }
+
+    fn broker_options(
+        config: &Settings,
+        tls: MqttTls,
+        tls_transport: &Option<Transport>,
+    ) -> Result<BrokerOptions> {
         let host = &config.pu_mqtt_host;
         let port = config.pu_mqtt_port;
         if host.is_empty() || port == 0 {
@@ -162,7 +184,11 @@ impl PepeunitMqttClient {
             .set_max_packet_size(Self::PACKET_BYTES, Self::PACKET_BYTES)
             .set_clean_session(true);
         if tls == MqttTls::Required || (tls == MqttTls::Auto && port == Self::TLS_PORT) {
-            options.set_transport(Transport::try_tls_with_default_config().map_err(mqtt_error)?);
+            let transport = match tls_transport {
+                Some(transport) => transport.clone(),
+                None => Transport::try_tls_with_default_config().map_err(mqtt_error)?,
+            };
+            options.set_transport(transport);
         }
         Ok(options)
     }
@@ -177,7 +203,9 @@ impl PepeunitMqttClient {
         let mut settings_changes = settings.subscribe();
         let config = settings_changes.borrow_and_update().clone();
         let tls = self.options.tls;
-        let options = Self::broker_options(&config, tls)?;
+        let transport = self.tls_transport.clone();
+        let broker_options = move |config: &Settings| Self::broker_options(config, tls, &transport);
+        let options = broker_options(&config)?;
         let mut network = NetworkOptions::new();
         network.set_tcp_nodelay(true);
         network.set_connection_timeout(self.options.timeout.as_secs().max(1));
@@ -213,7 +241,7 @@ impl PepeunitMqttClient {
         let driver = tokio::spawn(async move {
             let _settings = settings;
             let result = tokio::select! {
-                result = Self::drive(events, settings_changes, config, tls, &logger, inbox, &session_watch) => result,
+                result = Self::drive(events, settings_changes, config, broker_options, &logger, inbox, &session_watch) => result,
                 result = reconcile_subscriptions(subscription_client, subscriptions, &session_watch, ready, operation_timeout, recovery, &logger) => result,
             };
             if result.is_err() {
@@ -255,7 +283,7 @@ impl PepeunitMqttClient {
         mut events: EventLoop,
         mut settings: watch::Receiver<Arc<Settings>>,
         mut current: Arc<Settings>,
-        tls: MqttTls,
+        broker_options: impl Fn(&Settings) -> Result<BrokerOptions>,
         logger: &Logger,
         inbox: mpsc::Sender<(u64, MqttMessage)>,
         session: &SessionWatch,
@@ -268,7 +296,7 @@ impl PepeunitMqttClient {
                     change.map_err(|_| Error::MqttDisconnected)?;
                     let next = settings.borrow_and_update().clone();
                     if !current.same_connection(&next) {
-                        match Self::broker_options(&next, tls) {
+                        match broker_options(&next) {
                             Ok(options) => {
                                 session.status.send_replace(SessionStatus::Offline);
                                 session.connection.send_replace(None);

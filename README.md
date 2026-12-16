@@ -20,11 +20,16 @@ During playback, click to pause or resume, turn to seek, and hold to return. The
 
 ## Installation
 
-1. On Linux amd64, install `ffmpeg` and `ffprobe` on `PATH`, the system TLS CA certificates, and the OpenSSL 3 runtime. Use Debian 13 or a compatible runtime.
+1. Use Linux amd64. The release executable includes FFmpeg, ffprobe, and fallback TLS CA certificates. It supports MP4 video with H.264, HEVC, MPEG-4 Part 2, AV1, VP8, VP9, MJPEG, and MPEG-2.
 2. Create a Unit in Pepeunit, select the release tag and `mp4-streaming-linux-amd64.bin`, then save the environment. Match `WIDTH` and `HEIGHT` to the display.
 3. Download the executable and `.env` from Pepeunit into the same directory. Put MP4 files in `videos/` there or set `VIDEO_DIR` to a different directory.
 4. Link the display's `encoder_action` output to this Unit's `encoder_action` input. Link this Unit's `frame_stream` output to the display's `frame_stream` input.
 5. Run `chmod +x mp4-streaming-linux-amd64.bin` and `./mp4-streaming-linux-amd64.bin`. Check that the Unit comes online and the display shows the menu.
+
+If a video shows an error, check the process's standard error for details from `ffprobe` or `ffmpeg`.
+On systems that disallow executable memory files, the Unit extracts the tools to a temporary directory. Set `TMPDIR` to a writable directory that allows executable files if the system default prevents execution.
+
+The release uses [FFmpeg](https://ffmpeg.org/) and [dav1d](https://code.videolan.org/videolan/dav1d). The companion `mp4-streaming-media-sources.tar` release asset contains their exact sources, license notices, and build recipe.
 
 ## Environment
 

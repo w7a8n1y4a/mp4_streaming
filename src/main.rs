@@ -3,12 +3,14 @@ mod config;
 mod frame;
 mod media;
 mod publish;
+mod runtime;
 mod ui;
 
 use app::{Action, App};
 use config::Config;
 use media::Catalog;
-use pepeunit_client::{MqttOptions, PepeunitClient};
+use pepeunit_client::PepeunitClient;
+use runtime::MediaTools;
 use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -23,15 +25,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .ok_or_else(|| io::Error::other("Executable directory unavailable"))?
         .to_owned();
-    let client = PepeunitClient::builder(home.join(".env"), home.join("log.ndjson"))
-        .enable_mqtt(MqttOptions::default())
-        .build()?;
+    let builder = PepeunitClient::builder(home.join(".env"), home.join("log.ndjson"));
+    let client = runtime::build_client(builder)?;
     let initial = Config::read(&client.settings(), &home).map_err(|name| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid setting {name}"),
         )
     })?;
+    let tools = Arc::new(MediaTools::load()?);
     let (configured, mut configuration) = watch::channel(initial.clone());
     client.set_settings_update_handler(move |client, settings| {
         let configured = configured.clone();
@@ -78,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (indexed, mut catalog) = watch::channel(Arc::new(Catalog::default()));
     let (rescan, rescan_state) = watch::channel(0_u64);
-    let mut indexer = start_index(&initial.root, &indexed, &rescan_state);
+    let mut indexer = start_index(&initial.root, &tools, &indexed, &rescan_state);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     tokio::select! {
@@ -96,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let state_client = client.clone();
     let mut state_cycle = tokio::spawn(async move { state_client.run_main_cycle().await });
-    let mut app = App::new(initial, catalog.borrow_and_update().clone());
+    let mut app = App::new(initial, catalog.borrow_and_update().clone(), tools.clone());
     let mut fps = app.fps();
     let mut clock = frame_clock(fps);
     let result = loop {
@@ -111,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let empty = Arc::new(Catalog::default());
                     indexed.send_replace(empty.clone());
                     app.replace_catalog(empty);
-                    indexer = start_index(&next.root, &indexed, &rescan_state);
+                    indexer = start_index(&next.root, &tools, &indexed, &rescan_state);
                 }
                 app.reconfigure(next);
                 false
@@ -157,11 +159,13 @@ fn frame_clock(fps: u32) -> Interval {
 
 fn start_index(
     root: &Path,
+    tools: &Arc<MediaTools>,
     indexed: &watch::Sender<Arc<Catalog>>,
     rescan: &watch::Receiver<u64>,
 ) -> JoinHandle<()> {
     tokio::spawn(media::index(
         root.to_owned(),
+        tools.clone(),
         rescan.clone(),
         indexed.clone(),
     ))

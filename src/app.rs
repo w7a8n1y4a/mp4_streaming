@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     frame::Frame,
     media::{Catalog, Decoder, Status},
+    runtime::MediaTools,
     ui::{Canvas, Icon},
 };
 use rand::seq::SliceRandom;
@@ -100,7 +101,7 @@ impl Playback {
         self.waiting_for_frame = true;
     }
 
-    fn start_decoder(&mut self, config: &Config) {
+    fn start_decoder(&mut self, config: &Config, tools: &Arc<MediaTools>) {
         let prepared = self
             .next_decoder
             .take()
@@ -112,13 +113,14 @@ impl Playback {
                     self.position,
                     config.geometry,
                     config.video_fps,
+                    tools.clone(),
                 )
             },
             |(_, decoder)| decoder,
         ));
     }
 
-    fn prefill_next(&mut self, config: &Config) {
+    fn prefill_next(&mut self, config: &Config, tools: &Arc<MediaTools>) {
         if self.next_decoder.is_some() {
             return;
         }
@@ -132,6 +134,7 @@ impl Playback {
                 0.0,
                 config.geometry,
                 config.video_fps,
+                tools.clone(),
             );
             self.next_decoder = Some((path.clone(), decoder));
         }
@@ -209,6 +212,7 @@ impl Playback {
 
 pub struct App {
     pub config: Config,
+    tools: Arc<MediaTools>,
     catalog: Arc<Catalog>,
     page: Page,
     playing: Option<Playback>,
@@ -218,9 +222,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, catalog: Arc<Catalog>) -> Self {
+    pub fn new(config: Config, catalog: Arc<Catalog>, tools: Arc<MediaTools>) -> Self {
         Self {
             config,
+            tools,
             catalog,
             page: Page::Splash,
             playing: None,
@@ -507,7 +512,7 @@ impl App {
                     .is_none_or(|hint| now >= hint.resume_at)
             {
                 if playing.decoder.is_none() {
-                    playing.start_decoder(&self.config);
+                    playing.start_decoder(&self.config, &self.tools);
                 }
                 let frames = &mut playing.decoder.as_mut().expect("active decoder").frames;
                 let frame = frames.try_recv();
@@ -529,9 +534,9 @@ impl App {
                         changed = true;
                         if !playing.paused && finished_clip {
                             // Present the buffered tail while the next process starts.
-                            playing.prefill_next(&self.config);
+                            playing.prefill_next(&self.config, &self.tools);
                             if empty && playing.advance(&self.catalog) {
-                                playing.start_decoder(&self.config);
+                                playing.start_decoder(&self.config, &self.tools);
                             }
                         }
                     }
@@ -543,7 +548,7 @@ impl App {
                             self.playing = None;
                             self.show("Нет данных");
                         } else {
-                            playing.start_decoder(&self.config);
+                            playing.start_decoder(&self.config, &self.tools);
                         }
                         return None;
                     }
@@ -752,7 +757,8 @@ mod tests {
         let settings = pepeunit_client::Settings::default();
         let config = Config::read(&settings, Path::new(".")).unwrap();
         let geometry = config.geometry;
-        let mut app = App::new(config, Arc::new(Catalog::default()));
+        let tools = Arc::new(MediaTools::load().unwrap());
+        let mut app = App::new(config, Arc::new(Catalog::default()), tools);
         app.start(vec![PathBuf::from("film.mp4")], Playlist::Single);
         let playing = app.playing.as_mut().unwrap();
         playing.position = 20.0;
