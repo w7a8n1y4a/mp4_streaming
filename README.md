@@ -117,6 +117,13 @@ The release bundles FFmpeg and dav1d. Their source archives include the licenses
     ],
     "qos": 0,
     "description": "Bare UTF-8 action from the display encoder.",
+    "examples": {
+      "Turn left": "Left",
+      "Turn right": "Right",
+      "Click": "One",
+      "Double-click": "Double",
+      "Hold": "Long"
+    },
     "optional": false,
     "nullable": false
   },

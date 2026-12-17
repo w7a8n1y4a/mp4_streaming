@@ -73,6 +73,12 @@ input:
     enum: [One, Double, Long, Right, Left]
     qos: 0
     description: Bare UTF-8 action from the display encoder.
+    examples:
+      "Turn left": Left
+      "Turn right": Right
+      "Click": One
+      "Double-click": Double
+      "Hold": Long
 
 output:
   library_list:
